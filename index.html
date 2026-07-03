@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Alien Invasion</title>
+<style>
+  :root {
+    --bg: #0a0e1a;
+    --panel: #131a2e;
+    --accent: #4fe3c1;
+    --accent2: #ffcb3d;
+    --danger: #ff5c7a;
+    --text: #e8ecf6;
+    --muted: #8b95b3;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+  }
+  #wrap {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+  }
+  #game {
+    background: #060913;
+    border: 1px solid #232c47;
+    border-radius: 8px;
+    box-shadow: 0 0 60px rgba(79, 227, 193, 0.08);
+    max-width: 96vw;
+    max-height: 88vh;
+  }
+  #hint {
+    color: var(--muted);
+    font-size: 13px;
+    letter-spacing: 0.04em;
+  }
+  #hint kbd {
+    background: var(--panel);
+    border: 1px solid #2a3352;
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-family: inherit;
+    font-size: 12px;
+    color: var(--text);
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1000" height="700"></canvas>
+  <div id="hint">
+    <kbd>&larr;</kbd> <kbd>&rarr;</kbd> move &nbsp;&middot;&nbsp;
+    <kbd>Space</kbd> fire &nbsp;&middot;&nbsp;
+    <kbd>P</kbd> pause &nbsp;&middot;&nbsp;
+    <kbd>M</kbd> mute &nbsp;&middot;&nbsp;
+    <kbd>Q</kbd> quit to menu
+  </div>
+</div>
+
+<script>
+"use strict";
+
+/* ============================================================
+   Alien Invasion — a local, single-file homage to the classic
+   Python Crash Course project by Eric Matthes.
+
+   Faithful mechanics:
+   - Ship at bottom-center; arrow keys move, spacebar fires.
+   - Max 3 bullets on screen at once.
+   - Fleet sweeps sideways, drops down, reverses at edges.
+   - Clear the fleet -> next level, everything speeds up.
+   - Alien touches ship or bottom -> lose a ship. 3 ships total.
+   - Score per alien rises each level; high score persists.
+   - Easy / Medium / Hard difficulty selection (the Chapter 14
+     exercise) sets the starting speeds and speedup rate.
+   ============================================================ */
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width;
+const H = canvas.height;
+
+/* ---------- Settings (mirrors the book's Settings class) ---------- */
+
+const DIFFICULTIES = {
+  easy: {
+    label: "Easy",
+    color: "#4fe3c1",
+    desc: "Relaxed fleet, gentle ramp-up",
+    shipSpeed: 6.0,
+    bulletSpeed: 9.0,
+    alienSpeed: 0.8,
+    fleetDropSpeed: 22,
+    speedupScale: 1.10,
+    alienRows: 3,
+  },
+  medium: {
+    label: "Medium",
+    color: "#ffcb3d",
+    desc: "The classic experience",
+    shipSpeed: 6.5,
+    bulletSpeed: 10.0,
+    alienSpeed: 1.3,
+    fleetDropSpeed: 30,
+    speedupScale: 1.18,
+    alienRows: 4,
+  },
+  hard: {
+    label: "Hard",
+    color: "#ff5c7a",
+    desc: "Fast fleet, punishing ramp-up",
+    shipSpeed: 7.0,
+    bulletSpeed: 11.0,
+    alienSpeed: 2.0,
+    fleetDropSpeed: 40,
+    speedupScale: 1.28,
+    alienRows: 5,
+  },
+};
+
+const settings = {
+  shipLimit: 3,          // ships per game
+  bulletsAllowed: 3,     // max bullets on screen (like the original)
+  bulletWidth: 4,
+  bulletHeight: 15,
+  alienPoints0: 50,      // base points per alien
+  scoreScale: 1.5,       // points multiplier per level (book value)
+  difficulty: "medium",
+
+  // dynamic (reset each game, scaled each level)
+  shipSpeed: 0, bulletSpeed: 0, alienSpeed: 0,
+  fleetDropSpeed: 0, fleetDirection: 1, alienPoints: 0,
+
+  initDynamic(diffKey) {
+    const d = DIFFICULTIES[diffKey];
+    this.difficulty = diffKey;
+    this.shipSpeed = d.shipSpeed;
+    this.bulletSpeed = d.bulletSpeed;
+    this.alienSpeed = d.alienSpeed;
+    this.fleetDropSpeed = d.fleetDropSpeed;
+    this.fleetDirection = 1;
+    this.alienPoints = this.alienPoints0;
+  },
+
+  increaseSpeed() {
+    const s = DIFFICULTIES[this.difficulty].speedupScale;
+    this.shipSpeed *= 1 + (s - 1) * 0.35;   // ship ramps slower than fleet
+    this.bulletSpeed *= 1 + (s - 1) * 0.5;
+    this.alienSpeed *= s;
+    this.alienPoints = Math.round(this.alienPoints * this.scoreScale);
+  },
+};
+
+/* ---------- Persistent high scores (per difficulty) ---------- */
+
+const HS_KEY = "alienInvasion.highScores";
+function loadHighScores() {
+  try {
+    return Object.assign({ easy: 0, medium: 0, hard: 0 },
+      JSON.parse(localStorage.getItem(HS_KEY) || "{}"));
+  } catch { return { easy: 0, medium: 0, hard: 0 }; }
+}
+function saveHighScores(hs) {
+  try { localStorage.setItem(HS_KEY, JSON.stringify(hs)); } catch {}
+}
+
+/* ---------- Sound (tiny WebAudio blips, no assets) ---------- */
+
+const sound = {
+  ac: null, muted: false,
+  ensure() {
+    if (!this.ac) {
+      try { this.ac = new (window.AudioContext || window.webkitAudioContext)(); }
+      catch { this.ac = null; }
+    }
+    if (this.ac && this.ac.state === "suspended") this.ac.resume();
+  },
+  blip(freq, dur, type = "square", vol = 0.04) {
+    if (this.muted || !this.ac) return;
+    const t = this.ac.currentTime;
+    const osc = this.ac.createOscillator();
+    const g = this.ac.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g).connect(this.ac.destination);
+    osc.start(t);
+    osc.stop(t + dur);
+  },
+  shoot()   { this.blip(880, 0.08, "square"); },
+  hit()     { this.blip(220, 0.15, "sawtooth"); },
+  shipLost(){ this.blip(110, 0.5, "sawtooth", 0.06); },
+  levelUp() { this.blip(660, 0.12); setTimeout(() => this.blip(990, 0.15), 110); },
+};
+
+/* ---------- Game state ---------- */
+
+const game = {
+  state: "menu",          // menu | playing | paused | shipHit | gameover
+  score: 0,
+  level: 1,
+  shipsLeft: 0,
+  highScores: loadHighScores(),
+  shipHitTimer: 0,
+  menuIndex: 1,           // default highlight: Medium
+  stars: [],
+  frame: 0,
+};
+
+const ship = { w: 44, h: 30, x: W / 2, y: H - 40, movingLeft: false, movingRight: false };
+let bullets = [];   // {x, y}
+let aliens = [];    // {x, y, alive, wobble}
+let particles = []; // explosion bits
+
+const ALIEN_W = 40, ALIEN_H = 30, ALIEN_GAP_X = 26, ALIEN_GAP_Y = 22;
+
+for (let i = 0; i < 90; i++) {
+  game.stars.push({
+    x: Math.random() * W,
+    y: Math.random() * H,
+    r: Math.random() * 1.4 + 0.3,
+    tw: Math.random() * Math.PI * 2,
+  });
+}
+
+/* ---------- Fleet / game setup ---------- */
+
+function createFleet() {
+  aliens = [];
+  const rows = DIFFICULTIES[settings.difficulty].alienRows;
+  const cols = Math.floor((W - 2 * ALIEN_W) / (ALIEN_W + ALIEN_GAP_X));
+  const fleetWidth = cols * ALIEN_W + (cols - 1) * ALIEN_GAP_X;
+  const startX = (W - fleetWidth) / 2;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      aliens.push({
+        x: startX + c * (ALIEN_W + ALIEN_GAP_X),
+        y: 70 + r * (ALIEN_H + ALIEN_GAP_Y),
+        alive: true,
+        wobble: Math.random() * Math.PI * 2,
+      });
+    }
+  }
+}
+
+function centerShip() {
+  ship.x = W / 2;
+  ship.movingLeft = ship.movingRight = false;
+}
+
+function startGame(diffKey) {
+  settings.initDynamic(diffKey);
+  game.score = 0;
+  game.level = 1;
+  game.shipsLeft = settings.shipLimit;
+  bullets = [];
+  particles = [];
+  createFleet();
+  centerShip();
+  game.state = "playing";
+}
+
+function quitToMenu() {
+  game.state = "menu";
+  bullets = [];
+  particles = [];
+}
+
+/* ---------- Update logic ---------- */
+
+function fireBullet() {
+  if (bullets.length < settings.bulletsAllowed) {
+    bullets.push({ x: ship.x, y: ship.y - ship.h / 2 });
+    sound.shoot();
+  }
+}
+
+function explode(x, y, color) {
+  for (let i = 0; i < 14; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = Math.random() * 3.5 + 0.8;
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: 1, color,
+    });
+  }
+}
+
+function livingAliens() { return aliens.filter(a => a.alive); }
+
+function updatePlaying() {
+  // ship
+  if (ship.movingRight) ship.x += settings.shipSpeed;
+  if (ship.movingLeft) ship.x -= settings.shipSpeed;
+  ship.x = Math.max(ship.w / 2, Math.min(W - ship.w / 2, ship.x));
+
+  // bullets
+  for (const b of bullets) b.y -= settings.bulletSpeed;
+  bullets = bullets.filter(b => b.y + settings.bulletHeight > 0);
+
+  // fleet edge check -> drop and reverse
+  const live = livingAliens();
+  let hitEdge = false;
+  for (const a of live) {
+    const nx = a.x + settings.alienSpeed * settings.fleetDirection;
+    if (nx <= 6 || nx + ALIEN_W >= W - 6) { hitEdge = true; break; }
+  }
+  if (hitEdge) {
+    for (const a of aliens) a.y += settings.fleetDropSpeed;
+    settings.fleetDirection *= -1;
+  }
+  for (const a of aliens) {
+    a.x += settings.alienSpeed * settings.fleetDirection;
+    a.wobble += 0.08;
+  }
+
+  // bullet-alien collisions
+  for (const b of bullets) {
+    for (const a of aliens) {
+      if (!a.alive) continue;
+      if (b.x > a.x && b.x < a.x + ALIEN_W &&
+          b.y > a.y && b.y < a.y + ALIEN_H) {
+        a.alive = false;
+        b.dead = true;
+        game.score += settings.alienPoints;
+        explode(a.x + ALIEN_W / 2, a.y + ALIEN_H / 2, "#4fe3c1");
+        sound.hit();
+        const hs = game.highScores;
+        if (game.score > hs[settings.difficulty]) {
+          hs[settings.difficulty] = game.score;
+          saveHighScores(hs);
+        }
+        break;
+      }
+    }
+  }
+  bullets = bullets.filter(b => !b.dead);
+
+  // fleet cleared -> next level
+  if (livingAliens().length === 0) {
+    bullets = [];
+    settings.increaseSpeed();
+    game.level += 1;
+    createFleet();
+    centerShip();
+    sound.levelUp();
+    return;
+  }
+
+  // alien-ship collision & aliens reaching bottom
+  const shipBox = {
+    left: ship.x - ship.w / 2, right: ship.x + ship.w / 2,
+    top: ship.y - ship.h / 2, bottom: ship.y + ship.h / 2,
+  };
+  for (const a of livingAliens()) {
+    const overlapsShip =
+      a.x < shipBox.right && a.x + ALIEN_W > shipBox.left &&
+      a.y < shipBox.bottom && a.y + ALIEN_H > shipBox.top;
+    if (overlapsShip || a.y + ALIEN_H >= H - 8) {
+      shipHit();
+      return;
+    }
+  }
+
+  // particles
+  updateParticles();
+}
+
+function shipHit() {
+  game.shipsLeft -= 1;
+  explode(ship.x, ship.y, "#ff5c7a");
+  sound.shipLost();
+  if (game.shipsLeft <= 0) {
+    game.state = "gameover";
+  } else {
+    game.state = "shipHit";
+    game.shipHitTimer = 60; // ~1s pause, like the book's sleep(0.5)
+    bullets = [];
+    createFleet();
+    centerShip();
+  }
+}
+
+function updateParticles() {
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.05;
+    p.life -= 0.03;
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+
+/* ---------- Drawing ---------- */
+
+function drawStars() {
+  for (const s of game.stars) {
+    const a = 0.35 + 0.3 * Math.sin(game.frame * 0.02 + s.tw);
+    ctx.fillStyle = `rgba(232, 236, 246, ${a})`;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawShip(x, y, scale = 1) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+  // hull
+  ctx.fillStyle = "#dfe7ff";
+  ctx.beginPath();
+  ctx.moveTo(0, -18);
+  ctx.lineTo(9, 2);
+  ctx.lineTo(22, 12);
+  ctx.lineTo(10, 12);
+  ctx.lineTo(6, 15);
+  ctx.lineTo(-6, 15);
+  ctx.lineTo(-10, 12);
+  ctx.lineTo(-22, 12);
+  ctx.lineTo(-9, 2);
+  ctx.closePath();
+  ctx.fill();
+  // cockpit
+  ctx.fillStyle = "#4fe3c1";
+  ctx.beginPath();
+  ctx.ellipse(0, -2, 4.5, 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // engine glow
+  ctx.fillStyle = "rgba(255, 203, 61, 0.9)";
+  ctx.beginPath();
+  ctx.moveTo(-5, 15);
+  ctx.lineTo(5, 15);
+  ctx.lineTo(0, 15 + 6 + Math.random() * 5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawAlien(a) {
+  const x = a.x, y = a.y + Math.sin(a.wobble) * 2;
+  ctx.save();
+  ctx.translate(x + ALIEN_W / 2, y + ALIEN_H / 2);
+  // body
+  ctx.fillStyle = "#8f7bff";
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 17, 11, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // dome
+  ctx.fillStyle = "rgba(79, 227, 193, 0.85)";
+  ctx.beginPath();
+  ctx.arc(0, -5, 9, Math.PI, 0);
+  ctx.fill();
+  // eyes
+  ctx.fillStyle = "#0a0e1a";
+  ctx.beginPath();
+  ctx.arc(-5, -5, 2.2, 0, Math.PI * 2);
+  ctx.arc(5, -5, 2.2, 0, Math.PI * 2);
+  ctx.fill();
+  // legs
+  ctx.strokeStyle = "#8f7bff";
+  ctx.lineWidth = 2.5;
+  const legPhase = Math.sin(a.wobble * 2) * 2;
+  for (const lx of [-10, 0, 10]) {
+    ctx.beginPath();
+    ctx.moveTo(lx, 8);
+    ctx.lineTo(lx + legPhase, 14);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBullets() {
+  ctx.fillStyle = "#ffcb3d";
+  ctx.shadowColor = "#ffcb3d";
+  ctx.shadowBlur = 8;
+  for (const b of bullets) {
+    ctx.fillRect(b.x - settings.bulletWidth / 2, b.y,
+                 settings.bulletWidth, settings.bulletHeight);
+  }
+  ctx.shadowBlur = 0;
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(p.life, 0);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  const diff = DIFFICULTIES[settings.difficulty];
+  ctx.font = "600 18px 'Segoe UI', system-ui, sans-serif";
+  ctx.textBaseline = "top";
+
+  // score (left)
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#e8ecf6";
+  ctx.fillText(`Score  ${game.score.toLocaleString()}`, 20, 14);
+
+  // high score (center)
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffcb3d";
+  ctx.fillText(`High  ${game.highScores[settings.difficulty].toLocaleString()}`, W / 2, 14);
+
+  // level + difficulty (right)
+  ctx.textAlign = "right";
+  ctx.fillStyle = diff.color;
+  ctx.fillText(`${diff.label}  ·  Level ${game.level}`, W - 20, 14);
+
+  // remaining ships (small icons, top-left under score)
+  for (let i = 0; i < game.shipsLeft; i++) {
+    drawShip(30 + i * 34, 58, 0.55);
+  }
+}
+
+function drawOverlayBox(w, h) {
+  ctx.fillStyle = "rgba(6, 9, 19, 0.82)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#131a2e";
+  ctx.strokeStyle = "#2a3352";
+  ctx.lineWidth = 1.5;
+  const x = (W - w) / 2, y = (H - h) / 2;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 14);
+  ctx.fill();
+  ctx.stroke();
+  return { x, y };
+}
+
+const DIFF_KEYS = ["easy", "medium", "hard"];
+const menuButtons = []; // repopulated each draw for hit-testing
+
+function drawMenu() {
+  menuButtons.length = 0;
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  // title
+  ctx.font = "800 64px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#e8ecf6";
+  ctx.shadowColor = "#4fe3c1";
+  ctx.shadowBlur = 24;
+  ctx.fillText("ALIEN INVASION", W / 2, 130);
+  ctx.shadowBlur = 0;
+
+  ctx.font = "400 17px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#8b95b3";
+  ctx.fillText("Choose your difficulty", W / 2, 195);
+
+  // a little decorative fleet
+  for (let i = 0; i < 5; i++) {
+    drawAlien({ x: W / 2 - 5 * 33 + i * 66, y: 232, wobble: game.frame * 0.05 + i });
+  }
+
+  // difficulty buttons
+  const bw = 460, bh = 78, gap = 22;
+  const startY = 320;
+  DIFF_KEYS.forEach((key, i) => {
+    const d = DIFFICULTIES[key];
+    const x = (W - bw) / 2, y = startY + i * (bh + gap);
+    const selected = i === game.menuIndex;
+    menuButtons.push({ key, x, y, w: bw, h: bh });
+
+    ctx.fillStyle = selected ? "rgba(79, 227, 193, 0.10)" : "#131a2e";
+    ctx.strokeStyle = selected ? d.color : "#2a3352";
+    ctx.lineWidth = selected ? 2.5 : 1.5;
+    ctx.beginPath();
+    ctx.roundRect(x, y, bw, bh, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.textAlign = "left";
+    ctx.font = "700 24px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = d.color;
+    ctx.fillText(d.label, x + 28, y + 27);
+    ctx.font = "400 14px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#8b95b3";
+    ctx.fillText(d.desc, x + 28, y + 54);
+
+    ctx.textAlign = "right";
+    ctx.font = "600 15px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#ffcb3d";
+    ctx.fillText(`High: ${game.highScores[key].toLocaleString()}`, x + bw - 28, y + bh / 2);
+
+    if (selected) {
+      ctx.textAlign = "left";
+      ctx.fillStyle = d.color;
+      ctx.font = "700 22px 'Segoe UI', system-ui, sans-serif";
+      ctx.fillText("▶", x - 34, y + bh / 2);
+    }
+  });
+
+  ctx.textAlign = "center";
+  ctx.font = "400 15px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#8b95b3";
+  ctx.fillText("↑ ↓ select   ·   Enter or click to play", W / 2, startY + 3 * (bh + gap) + 24);
+}
+
+function drawPaused() {
+  const box = drawOverlayBox(420, 160);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "800 36px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#e8ecf6";
+  ctx.fillText("PAUSED", W / 2, box.y + 62);
+  ctx.font = "400 15px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#8b95b3";
+  ctx.fillText("Press P to resume · Q for menu", W / 2, box.y + 110);
+}
+
+function drawGameOver() {
+  const box = drawOverlayBox(520, 280);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "800 44px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#ff5c7a";
+  ctx.fillText("GAME OVER", W / 2, box.y + 66);
+
+  const isRecord = game.score > 0 && game.score >= game.highScores[settings.difficulty];
+  ctx.font = "600 22px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#e8ecf6";
+  ctx.fillText(`Final score: ${game.score.toLocaleString()}`, W / 2, box.y + 128);
+  ctx.font = "400 16px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = isRecord ? "#ffcb3d" : "#8b95b3";
+  ctx.fillText(
+    isRecord ? "★ New high score! ★"
+             : `High score: ${game.highScores[settings.difficulty].toLocaleString()}`,
+    W / 2, box.y + 166);
+
+  ctx.fillStyle = "#8b95b3";
+  ctx.fillText("Enter — play again  ·  Q — menu", W / 2, box.y + 226);
+}
+
+/* ---------- Main loop ---------- */
+
+function tick() {
+  game.frame++;
+
+  if (game.state === "playing") {
+    updatePlaying();
+  } else if (game.state === "shipHit") {
+    updateParticles();
+    if (--game.shipHitTimer <= 0) game.state = "playing";
+  } else {
+    updateParticles();
+  }
+
+  // render
+  ctx.clearRect(0, 0, W, H);
+  drawStars();
+
+  if (game.state === "menu") {
+    drawMenu();
+  } else {
+    for (const a of livingAliens()) drawAlien(a);
+    drawBullets();
+    if (game.state !== "gameover") {
+      const flicker = game.state === "shipHit" && (game.frame >> 2) % 2 === 0;
+      if (!flicker) drawShip(ship.x, ship.y);
+    }
+    drawParticles();
+    drawHUD();
+    if (game.state === "paused") drawPaused();
+    if (game.state === "gameover") drawGameOver();
+  }
+
+  requestAnimationFrame(tick);
+}
+
+/* ---------- Input ---------- */
+
+document.addEventListener("keydown", (e) => {
+  sound.ensure();
+  const k = e.key;
+
+  if (game.state === "menu") {
+    if (k === "ArrowUp") game.menuIndex = (game.menuIndex + 2) % 3;
+    else if (k === "ArrowDown") game.menuIndex = (game.menuIndex + 1) % 3;
+    else if (k === "Enter" || k === " ") startGame(DIFF_KEYS[game.menuIndex]);
+    else if (k === "1" || k === "2" || k === "3") startGame(DIFF_KEYS[+k - 1]);
+    if (k === " " || k.startsWith("Arrow")) e.preventDefault();
+    return;
+  }
+
+  if (game.state === "gameover") {
+    if (k === "Enter") startGame(settings.difficulty);
+    else if (k === "q" || k === "Q") quitToMenu();
+    return;
+  }
+
+  switch (k) {
+    case "ArrowRight": ship.movingRight = true; e.preventDefault(); break;
+    case "ArrowLeft": ship.movingLeft = true; e.preventDefault(); break;
+    case " ":
+      e.preventDefault();
+      if (game.state === "playing") fireBullet();
+      break;
+    case "p": case "P":
+      if (game.state === "playing") game.state = "paused";
+      else if (game.state === "paused") game.state = "playing";
+      break;
+    case "m": case "M":
+      sound.muted = !sound.muted;
+      break;
+    case "q": case "Q":
+      quitToMenu();
+      break;
+  }
+});
+
+document.addEventListener("keyup", (e) => {
+  if (e.key === "ArrowRight") ship.movingRight = false;
+  if (e.key === "ArrowLeft") ship.movingLeft = false;
+});
+
+canvas.addEventListener("click", (e) => {
+  sound.ensure();
+  if (game.state !== "menu") return;
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (W / rect.width);
+  const my = (e.clientY - rect.top) * (H / rect.height);
+  for (const b of menuButtons) {
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+      startGame(b.key);
+      return;
+    }
+  }
+});
+
+canvas.addEventListener("mousemove", (e) => {
+  if (game.state !== "menu") return;
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (W / rect.width);
+  const my = (e.clientY - rect.top) * (H / rect.height);
+  menuButtons.forEach((b, i) => {
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+      game.menuIndex = i;
+    }
+  });
+});
+
+/* expose a handle for automated testing */
+window.__game = { game, settings, startGame, get aliens() { return aliens; }, get bullets() { return bullets; }, ship, fireBullet };
+
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
